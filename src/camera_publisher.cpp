@@ -22,12 +22,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-#include <cstdio>
+#include <chrono>
 #include <functional>
-#include <iostream>
-#include <tuple>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "camera_info_manager/camera_info_manager.hpp"
+#include "rclcpp/contexts/default_context.hpp"
 #include "rclcpp/executors.hpp"
 #include "rclcpp/node.hpp"
 #include "stereo_msgs/msg/disparity_image.hpp"
@@ -38,6 +41,7 @@ SOFTWARE.
 #include "depthai/device/DataQueue.hpp"
 #include "depthai/device/Device.hpp"
 #include "depthai/pipeline/Pipeline.hpp"
+#include "depthai/pipeline/node/ColorCamera.hpp"
 #include "depthai/pipeline/node/IMU.hpp"
 #include "depthai/pipeline/node/MonoCamera.hpp"
 #include "depthai/pipeline/node/StereoDepth.hpp"
@@ -46,424 +50,500 @@ SOFTWARE.
 #include "depthai_bridge/DisparityConverter.hpp"
 #include "depthai_bridge/ImageConverter.hpp"
 #include "depthai_bridge/ImuConverter.hpp"
-#include "depthai/pipeline/node/ColorCamera.hpp"
 
-std::vector<std::string> usbStrings = {"UNKNOWN", "LOW", "FULL", "HIGH", "SUPER", "SUPER_PLUS"};
+#include "oak_d_camera/color_converter.hpp"
+#include "oak_d_camera/frame_publisher.hpp"
 
-// Function to configure and create the DepthAI pipeline
-std::tuple<dai::Pipeline, int, int, int, int> createPipeline(
-  bool lrcheck, bool extended, bool subpixel, int confidence, int LRchecktresh, bool use_depth,
-  bool use_disparity, bool use_lr_raw)
+namespace
 {
-  // Creates the processing pipeline
+
+const char * const kUsbSpeeds[] = {"UNKNOWN", "LOW", "FULL", "HIGH", "SUPER", "SUPER_PLUS"};
+
+// Host queue size for image streams. Frames are consumed by a callback, so a short queue is enough
+// and avoids retaining dozens of frames in RAM.
+constexpr unsigned int kImageQueueSize = 4;
+constexpr unsigned int kImuQueueSize = 30;
+// History depth of the published topics (QoS Reliable, so any standard subscriber connects)
+constexpr size_t kImagePublishDepth = 5;
+constexpr size_t kImuPublishDepth = 30;
+
+// Interval of the check that detects a lost camera (USB unplugged, camera crashed...)
+constexpr std::chrono::seconds kWatchdogPeriod(1);
+// A running stream that delivers no frame for this long is considered lost
+constexpr double kStreamTimeout = 5.0;
+
+// Color resolution presets. The camera always captures 1080p; the ISP scales it down on the device
+// (num/den), so smaller presets also reduce USB traffic, host CPU and the depth/point cloud size.
+struct ColorPreset
+{
+  const char * name;
+  int num;
+  int den;
+  int width;
+  int height;
+};
+constexpr ColorPreset kColorPresets[] = {
+  {"1080p", 1, 1, 1920, 1080},
+  {"720p", 2, 3, 1280, 720},
+  {"540p", 1, 2, 960, 540},
+  {"360p", 1, 3, 640, 360},
+};
+
+const ColorPreset & findColorPreset(const std::string & name)
+{
+  for (const auto & preset : kColorPresets) {
+    if (name == preset.name) {
+      return preset;
+    }
+  }
+  throw std::runtime_error(
+    "Invalid color_resolution '" + name + "'. Valid values: 1080p, 720p, 540p, 360p");
+}
+
+// Node configuration (ROS parameters). The default values are in config/camera_params.yaml: the
+// node requires every parameter, so there is a single place to change them.
+struct Config
+{
+  std::string tfPrefix;
+  bool use_color, use_depth, use_raw, use_rect, use_disparity, use_imu;
+  std::string colorResolution;
+  int fps;
+  bool lr_check, extended_disparity, subpixel, fix_disparity;
+  int confidence_threshold, lr_check_threshold;
+
+  // Stereo processing (rectification, disparity, depth) is only needed for these streams
+  bool needsStereo() const {return use_depth || use_disparity || use_rect;}
+  bool needsMono() const {return needsStereo() || use_raw;}
+  // The depth is aligned to the color camera when it is enabled, to the right camera otherwise
+  bool alignToColor() const {return use_color;}
+};
+
+template<typename T>
+T requiredParameter(
+  rclcpp::Node & node, const std::string & name, rclcpp::ParameterType type,
+  std::vector<std::string> & missing)
+{
+  node.declare_parameter(name, type);
+  rclcpp::Parameter parameter;
+  if (!node.get_parameter(name, parameter) || parameter.get_type() == rclcpp::PARAMETER_NOT_SET) {
+    missing.push_back(name);
+    return T();
+  }
+  return parameter.get_value<T>();
+}
+
+void checkRange(const std::string & name, int value, int min, int max)
+{
+  if (value < min || value > max) {
+    throw std::runtime_error(
+      "Invalid " + name + " " + std::to_string(value) + ": it must be between " +
+      std::to_string(min) + " and " + std::to_string(max));
+  }
+}
+
+Config readConfig(rclcpp::Node & node)
+{
+  using rclcpp::ParameterType;
+  Config c;
+  std::vector<std::string> missing;
+  auto flag = [&](const char * n) {
+      return requiredParameter<bool>(node, n, ParameterType::PARAMETER_BOOL, missing);
+    };
+  auto integer = [&](const char * n) {
+      return static_cast<int>(
+        requiredParameter<int64_t>(node, n, ParameterType::PARAMETER_INTEGER, missing));
+    };
+  auto text = [&](const char * n) {
+      return requiredParameter<std::string>(node, n, ParameterType::PARAMETER_STRING, missing);
+    };
+
+  c.use_color = flag("use_color");
+  c.use_depth = flag("use_depth");
+  c.use_raw = flag("use_raw");
+  c.use_rect = flag("use_rect");
+  c.use_disparity = flag("use_disparity");
+  c.use_imu = flag("use_imu");
+  c.colorResolution = text("color_resolution");
+  c.fps = integer("fps");
+  c.lr_check = flag("lr_check");
+  c.extended_disparity = flag("extended_disparity");
+  c.subpixel = flag("subpixel");
+  c.fix_disparity = flag("fix_disparity");
+  c.confidence_threshold = integer("confidence_threshold");
+  c.lr_check_threshold = integer("lr_check_threshold");
+  c.tfPrefix = text("tf_prefix");
+
+  if (!missing.empty()) {
+    std::string list;
+    for (const auto & name : missing) {
+      list += (list.empty() ? "" : ", ") + name;
+    }
+    throw std::runtime_error(
+      "Missing parameters: " + list + ". Start the node with camera.launch.py or with "
+      "--ros-args --params-file <path>/camera_params.yaml");
+  }
+
+  // Invalid combinations and values are errors, not silently corrected
+  findColorPreset(c.colorResolution);
+  checkRange("fps", c.fps, 1, 60);
+  checkRange("confidence_threshold", c.confidence_threshold, 0, 255);
+  checkRange("lr_check_threshold", c.lr_check_threshold, 0, 255);
+  if (c.extended_disparity && c.subpixel) {
+    throw std::runtime_error("extended_disparity and subpixel cannot be enabled together");
+  }
+  if (!c.use_color && !c.needsMono() && !c.use_imu) {
+    throw std::runtime_error("No stream is enabled: nothing to publish");
+  }
+  return c;
+}
+
+// Makes an XLinkOut non-blocking with a short queue: if the USB link is congested the oldest frame
+// is dropped instead of stalling the producer node (and every other output sharing it).
+std::shared_ptr<dai::node::XLinkOut> createXLinkOut(dai::Pipeline & pipeline, const char * name)
+{
+  auto xout = pipeline.create<dai::node::XLinkOut>();
+  xout->setStreamName(name);
+  xout->input.setBlocking(false);
+  xout->input.setQueueSize(2);
+  return xout;
+}
+
+// Function to configure and create the DepthAI pipeline. Only the nodes and streams that are
+// enabled are created, so unused data does not travel through the USB.
+dai::Pipeline createPipeline(const Config & c)
+{
   dai::Pipeline pipeline;
 
   // Disables chunk size for XLink transfer
   pipeline.setXLinkChunkSize(0);
 
-  // Sets the resolution for the mono cameras and color camera
-  dai::node::MonoCamera::Properties::SensorResolution monoResolution =
-    dai::node::MonoCamera::Properties::SensorResolution::THE_480_P;
-  dai::ColorCameraProperties::SensorResolution colorResolution =
-    dai::ColorCameraProperties::SensorResolution::THE_1080_P;
-  int stereoWidth = 640, stereoHeight = 480, colorWidth = 1920, colorHeight = 1080;
-
-
-  // ------------------------------
   // IMU
-  // ------------------------------
+  if (c.use_imu) {
+    auto imu = pipeline.create<dai::node::IMU>();
+    imu->enableIMUSensor(dai::IMUSensor::ACCELEROMETER_RAW, 500);
+    imu->enableIMUSensor(dai::IMUSensor::GYROSCOPE_RAW, 400);
+    imu->setBatchReportThreshold(5);  // Packets are sent in batches of up to 20 reports
+    imu->setMaxBatchReports(20);
+    imu->out.link(createXLinkOut(pipeline, "imu")->input);
+  }
 
-  // Creates node for IMU and XLink output connection
-  std::shared_ptr<dai::node::IMU> imu = pipeline.create<dai::node::IMU>();
-  std::shared_ptr<dai::node::XLinkOut> xoutImu = pipeline.create<dai::node::XLinkOut>();
-  xoutImu->setStreamName("imu");
+  // Color camera
+  const ColorPreset & preset = findColorPreset(c.colorResolution);
+  if (c.use_color) {
+    auto colorCam = pipeline.create<dai::node::ColorCamera>();
+    colorCam->setBoardSocket(dai::CameraBoardSocket::CAM_A);
+    colorCam->setResolution(dai::ColorCameraProperties::SensorResolution::THE_1080_P);
+    colorCam->setColorOrder(dai::ColorCameraProperties::ColorOrder::BGR);
+    colorCam->setIspScale(preset.num, preset.den);
+    colorCam->setFps(c.fps);
+    colorCam->video.link(createXLinkOut(pipeline, "color")->input);
+  }
 
-  // Configures IMU node
-  imu->enableIMUSensor(dai::IMUSensor::ACCELEROMETER_RAW, 500);
-  imu->enableIMUSensor(dai::IMUSensor::GYROSCOPE_RAW, 400);
-  imu->setBatchReportThreshold(5);
-  imu->setMaxBatchReports(20);  // Get one message only for now.
-
-  // Links IMU to its XLink output
-  imu->out.link(xoutImu->input);
-
-
-  // ------------------------------
-  // Color Camera
-  // ------------------------------
-
-  // Creates node for Color camera and XLink output connection
-  std::shared_ptr<dai::node::ColorCamera> colorCam = pipeline.create<dai::node::ColorCamera>();
-  std::shared_ptr<dai::node::XLinkOut> xoutColor = pipeline.create<dai::node::XLinkOut>();
-
-  // Configures stream names for Color output
-  xoutColor->setStreamName("color");
-
-  // Color camera configuration
-  colorCam->setBoardSocket(dai::CameraBoardSocket::CAM_A);
-  colorCam->setResolution(colorResolution);
-  colorCam->setColorOrder(dai::ColorCameraProperties::ColorOrder::BGR);
-  colorCam->setFps(35);
-
-  // Link Color camera to its XLink output
-  colorCam->video.link(xoutColor->input);
-
-
-  // ------------------------------
-  // Mono Cameras and Stereo Depth
-  // ------------------------------
-
+  // Mono cameras and stereo depth
   std::shared_ptr<dai::node::MonoCamera> monoLeft, monoRight;
-  std::shared_ptr<dai::node::XLinkOut> xoutLeft, xoutRight, xoutLeftRect, xoutRightRect;
+  if (c.needsMono()) {
+    monoLeft = pipeline.create<dai::node::MonoCamera>();
+    monoRight = pipeline.create<dai::node::MonoCamera>();
 
-  std::shared_ptr<dai::node::StereoDepth> stereo;
-  std::shared_ptr<dai::node::XLinkOut> xoutDepth, xoutDepthDisp;
-
-  if (use_depth || use_disparity || use_lr_raw) {
-    // Creates nodes for left and right mono cameras and stereo depth
-    monoLeft = pipeline.create<dai::node::MonoCamera>();  // Left mono camera
-    monoRight = pipeline.create<dai::node::MonoCamera>(); // Right mono camera
-    stereo = pipeline.create<dai::node::StereoDepth>();   // Stereo depth node
-
-    // Creates XLink output connections for left and right rectified images
-    xoutLeftRect = pipeline.create<dai::node::XLinkOut>();
-    xoutRightRect = pipeline.create<dai::node::XLinkOut>();
-
-    // Configures stream names for output connections
-    xoutLeftRect->setStreamName("left_rect");
-    xoutRightRect->setStreamName("right_rect");
-
-    // Mono camera configuration (left and right)
-    monoLeft->setResolution(monoResolution);
-    monoLeft->setBoardSocket(dai::CameraBoardSocket::CAM_B); // Sets camera socket
-    monoLeft->setFps(40);   // Sets FPS
-    monoRight->setResolution(monoResolution);
+    // Same FPS as the color camera so frames can be paired
+    monoLeft->setResolution(dai::node::MonoCamera::Properties::SensorResolution::THE_480_P);
+    monoLeft->setBoardSocket(dai::CameraBoardSocket::CAM_B);
+    monoLeft->setFps(c.fps);
+    monoRight->setResolution(dai::node::MonoCamera::Properties::SensorResolution::THE_480_P);
     monoRight->setBoardSocket(dai::CameraBoardSocket::CAM_C);
-    monoRight->setFps(40);
+    monoRight->setFps(c.fps);
 
-    // Stereo depth node configuration
-    stereo->initialConfig.setConfidenceThreshold(confidence); // Confidence threshold
-    stereo->setRectifyEdgeFillColor(0); // Black edge fill color for better cropping view
-    stereo->initialConfig.setLeftRightCheckThreshold(LRchecktresh);
-    stereo->setLeftRightCheck(lrcheck); // Enable/disable left-right check
-    stereo->setExtendedDisparity(extended); // Enable extended disparity
-    stereo->setSubpixel(subpixel); // Enable subpixel mode
-    stereo->setDepthAlign(dai::CameraBoardSocket::CAM_A); // Align depth to Color camera
+    // Unrectified images straight from the mono cameras (no stereo node needed)
+    if (c.use_raw) {
+      monoLeft->out.link(createXLinkOut(pipeline, "left")->input);
+      monoRight->out.link(createXLinkOut(pipeline, "right")->input);
+    }
+  }
 
-    // Link mono cameras to stereo depth node
+  if (c.needsStereo()) {
+    auto stereo = pipeline.create<dai::node::StereoDepth>();
+    stereo->initialConfig.setConfidenceThreshold(c.confidence_threshold);
+    stereo->setRectifyEdgeFillColor(0);  // Black edge fill color for better cropping view
+    stereo->initialConfig.setLeftRightCheckThreshold(c.lr_check_threshold);
+    stereo->setLeftRightCheck(c.lr_check);
+    stereo->setExtendedDisparity(c.extended_disparity);
+    stereo->setSubpixel(c.subpixel);
+    if (c.subpixel && c.fix_disparity) {
+      // 5 fractional bits: the disparity converter of depthai_bridge divides by 32
+      // (DepthAI uses 3 by default, which makes the published disparity 4 times too small)
+      stereo->setSubpixelFractionalBits(5);
+    }
+    // Depth must be aligned to the same camera whose frame_id/camera_info is published with it:
+    // color camera when it is enabled, right rectified camera otherwise.
+    if (c.alignToColor()) {
+      stereo->setDepthAlign(dai::CameraBoardSocket::CAM_A);
+      // Depth has the same size as the color image (matches the color camera_info)
+      stereo->setOutputSize(preset.width, preset.height);
+    } else {
+      stereo->setDepthAlign(dai::StereoDepthProperties::DepthAlign::RECTIFIED_RIGHT);
+    }
+
     monoLeft->out.link(stereo->left);
     monoRight->out.link(stereo->right);
 
-    // Link mono cameras to rectified outputs
-    stereo->rectifiedLeft.link(xoutLeftRect->input);
-    stereo->rectifiedRight.link(xoutRightRect->input);
+    if (c.use_rect) {
+      stereo->rectifiedLeft.link(createXLinkOut(pipeline, "left_rect")->input);
+      stereo->rectifiedRight.link(createXLinkOut(pipeline, "right_rect")->input);
+    }
+    if (c.use_depth) {
+      stereo->depth.link(createXLinkOut(pipeline, "depth")->input);
+    }
+    if (c.use_disparity) {
+      stereo->disparity.link(createXLinkOut(pipeline, "disparity")->input);
+    }
   }
-
-  // If using left and right raw images
-  if (use_lr_raw) {
-    // Creates XLink output connections for left and right raw images
-    xoutLeft = pipeline.create<dai::node::XLinkOut>();
-    xoutRight = pipeline.create<dai::node::XLinkOut>();
-
-    // Configures stream names for output connections
-    xoutLeft->setStreamName("left");
-    xoutRight->setStreamName("right");
-
-    // Link mono cameras to unrectified outputs (synced)
-    stereo->syncedLeft.link(xoutLeft->input);
-    stereo->syncedRight.link(xoutRight->input);
-
-    std::cout << "Using left and right raw images" << std::endl;
-  }
-
-  // If using depth images
-  if (use_depth) {
-    // Creates XLink output connection for depth images
-    xoutDepth = pipeline.create<dai::node::XLinkOut>();
-    xoutDepth->setStreamName("depth");
-
-    // Links stereo depth node to depth output
-    stereo->depth.link(xoutDepth->input);
-    std::cout << "Using depth images" << std::endl;
-  }
-
-  // If using disparity images
-  if (use_disparity) {
-    // Creates XLink output connection for disparity images
-    xoutDepthDisp = pipeline.create<dai::node::XLinkOut>();
-    xoutDepthDisp->setStreamName("disparity");
-
-    // Links stereo depth node to disparity output
-    stereo->disparity.link(xoutDepthDisp->input);
-
-    std::cout << "Using disparity images" << std::endl;
-  }
-
-  // Returns the pipeline and configured dimensions
-  return std::make_tuple(pipeline, stereoWidth, stereoHeight, colorWidth, colorHeight);
+  return pipeline;
 }
 
-int main(int argc, char ** argv)
+// Closes the DepthAI output queues. Closing a queue joins its reading thread, so no callback can
+// run afterwards. It is done in two places: before the ROS context is invalidated (otherwise the
+// callbacks keep publishing and fail with "context is invalid") and on destruction, which must
+// happen before the converters/publishers used by the callbacks are destroyed (declare it after
+// them).
+struct QueueCloser
 {
-  rclcpp::init(argc, argv); // Initializes ROS
-  auto node = rclcpp::Node::make_shared("camera_node"); // Creates a ROS node
+  using Queues = std::vector<std::shared_ptr<dai::DataOutputQueue>>;
+  std::shared_ptr<Queues> queues = std::make_shared<Queues>();
 
-  // Declare and get ROS parameters
-  std::string tfPrefix;
-  bool lrcheck, extended, subpixel, use_depth, use_disparity, use_lr_raw, pc_color, only_color,
-    use_pointcloud;
-  int confidence, LRchecktresh;
-  int monoWidth, monoHeight, colorWidth, colorHeight;
-
-  node->declare_parameter("tf_prefix", "oak");
-  node->declare_parameter("lrcheck", true);
-  node->declare_parameter("extended", false);
-  node->declare_parameter("subpixel", true);
-  node->declare_parameter("confidence", 200);
-  node->declare_parameter("LRchecktresh", 5);
-  node->declare_parameter("use_depth", true);
-  node->declare_parameter("use_disparity", true);
-  node->declare_parameter("use_lr_raw", true);
-  node->declare_parameter("pc_color", true);
-  node->declare_parameter("only_color", false);
-  node->declare_parameter("use_pointcloud", true);
-
-  node->get_parameter("tf_prefix", tfPrefix);
-  node->get_parameter("lrcheck", lrcheck);
-  node->get_parameter("extended", extended);
-  node->get_parameter("subpixel", subpixel);
-  node->get_parameter("confidence", confidence);
-  node->get_parameter("LRchecktresh", LRchecktresh);
-  node->get_parameter("use_depth", use_depth);
-  node->get_parameter("use_disparity", use_disparity);
-  node->get_parameter("use_lr_raw", use_lr_raw);
-  node->get_parameter("pc_color", pc_color);
-  node->get_parameter("only_color", only_color);
-  node->get_parameter("use_pointcloud", use_pointcloud);
-
-  if (only_color) {
-    use_depth = false;
-    use_disparity = false;
-    use_lr_raw = false;
-    use_pointcloud = false;
+  static void closeAll(const std::shared_ptr<Queues> & queues)
+  {
+    for (auto & q : *queues) {
+      try {
+        q->close();
+      } catch (...) {
+      }
+    }
   }
+  ~QueueCloser() {closeAll(queues);}
+};
 
-  // Creates the pipeline with specified parameters
-  dai::Pipeline pipeline;
-  std::tie(pipeline, monoWidth, monoHeight, colorWidth, colorHeight) = createPipeline(
-        lrcheck, extended, subpixel, confidence, LRchecktresh, use_depth, use_disparity,
-    use_lr_raw);
+using ImagePublisher = oak_d_camera::FramePublisher<sensor_msgs::msg::Image, dai::ImgFrame>;
+using DisparityPublisher =
+  oak_d_camera::FramePublisher<stereo_msgs::msg::DisparityImage, dai::ImgFrame>;
+using ImuPublisher = dai::rosBridge::BridgePublisher<sensor_msgs::msg::Imu, dai::IMUData>;
 
-  // Initialize DepthAI devices with configured pipeline
-  auto deviceInfoVec = dai::Device::getAnyAvailableDevice();
-  RCLCPP_INFO(node->get_logger(), "Camera detected: %d", std::get<0>(deviceInfoVec));
+// Returns 0 on a normal exit, 1 on a start-up error and 2 if the camera is lost while running
+int run(const std::shared_ptr<rclcpp::Node> & node)
+{
+  const auto logger = node->get_logger();
+  const Config cfg = readConfig(*node);
+  const ColorPreset & preset = findColorPreset(cfg.colorResolution);
+  const int monoWidth = 640, monoHeight = 480;
+
+  dai::Pipeline pipeline = createPipeline(cfg);
+
+  // Looks for a camera
+  auto deviceInfo = dai::Device::getAnyAvailableDevice();
+  if (!std::get<0>(deviceInfo)) {
+    RCLCPP_ERROR(logger,
+      "No OAK camera found. Check the USB cable/port (use a USB 3 port), that the camera is not "
+      "used by another process and that the Luxonis udev rules are installed.");
+    return 1;
+  }
+  RCLCPP_INFO(logger, "Camera detected");
 
   // Creates a DepthAI device with the pipeline and device information
-  dai::Device device(pipeline, std::get<1>(deviceInfoVec));
+  std::unique_ptr<dai::Device> devicePtr;
+  try {
+    devicePtr = std::make_unique<dai::Device>(pipeline, std::get<1>(deviceInfo));
+  } catch (const std::exception & e) {
+    if (std::string(e.what()).find("ALREADY_IN_USE") != std::string::npos) {
+      RCLCPP_ERROR(logger,
+        "The camera is in use by another process (another camera_node or a DepthAI program). "
+        "Close it and try again.");
+      return 1;
+    }
+    throw;
+  }
+  dai::Device & device = *devicePtr;
 
   // Reads calibration data from the device
   auto calibrationHandler = device.readCalibration();
 
   // Show configuration
-  RCLCPP_INFO(node->get_logger(), "-------------------------------");
-  RCLCPP_INFO(node->get_logger(), "System Information:");
-  RCLCPP_INFO(node->get_logger(), "- Device Name: %s",
-    calibrationHandler.getEepromData().boardName.c_str());
-  RCLCPP_INFO(node->get_logger(), "- Device MxID : %s", device.getMxId().c_str());
-  RCLCPP_INFO(node->get_logger(), "- Device USB status: %s",
-      usbStrings[static_cast<int32_t>(device.getUsbSpeed())].c_str());
-
-  RCLCPP_INFO(node->get_logger(), "- Color resolution: %dx%d", colorWidth, colorHeight);
-  RCLCPP_INFO(node->get_logger(), "- Color camera activated");
-
-  if (use_lr_raw || use_depth || use_disparity) {
-    RCLCPP_INFO(node->get_logger(), "- Mono resolution: %dx%d", monoWidth, monoHeight);
-    RCLCPP_INFO(node->get_logger(), "- Stereo cameras activated");
+  const auto usbSpeed = device.getUsbSpeed();
+  RCLCPP_INFO(logger, "-------------------------------");
+  RCLCPP_INFO(logger, "System Information:");
+  RCLCPP_INFO(logger, "- Device Name: %s", calibrationHandler.getEepromData().boardName.c_str());
+  RCLCPP_INFO(logger, "- Device MxID : %s", device.getMxId().c_str());
+  RCLCPP_INFO(logger, "- Device USB status: %s", kUsbSpeeds[static_cast<int32_t>(usbSpeed)]);
+  if (usbSpeed != dai::UsbSpeed::SUPER && usbSpeed != dai::UsbSpeed::SUPER_PLUS) {
+    RCLCPP_WARN(logger,
+      "The camera is not connected at USB 3 speed: expect dropped frames with several streams "
+      "enabled. Use a USB 3 port/cable or disable streams.");
   }
-
-  if (use_lr_raw) {
-    RCLCPP_INFO(node->get_logger(), "- Left and right raw images activated");
+  if (cfg.use_color) {
+    RCLCPP_INFO(logger, "- Color camera activated (%dx%d, %d fps)", preset.width, preset.height,
+      cfg.fps);
   }
-  if (use_depth) {
-    RCLCPP_INFO(node->get_logger(), "- Depth images activated");
+  if (cfg.needsMono()) {
+    RCLCPP_INFO(logger, "- Stereo cameras activated (%dx%d, %d fps)", monoWidth, monoHeight, cfg.fps);
   }
-  if (use_disparity) {
-    RCLCPP_INFO(node->get_logger(), "- Disparity images activated");
+  if (cfg.use_raw) {RCLCPP_INFO(logger, "- Left and right raw images activated");}
+  if (cfg.use_rect) {RCLCPP_INFO(logger, "- Left and right rectified images activated");}
+  if (cfg.use_depth) {RCLCPP_INFO(logger, "- Depth images activated");}
+  if (cfg.use_disparity) {
+    RCLCPP_INFO(logger, "- Disparity images activated (%s)",
+      cfg.fix_disparity ? "calibrated focal length and baseline" :
+      "depthai_bridge default values, they are NOT correct");
   }
-  if (use_pointcloud) {
-    if (pc_color) {
-      RCLCPP_INFO(node->get_logger(), "- Pointcloud activated with color");
-    } else {
-      RCLCPP_INFO(node->get_logger(), "- Pointcloud activated with intensity");
-    }
+  if (cfg.use_imu) {RCLCPP_INFO(logger, "- IMU activated");}
+  if (cfg.use_depth) {
+    RCLCPP_INFO(logger, "- Depth aligned to the %s camera",
+      cfg.alignToColor() ? "color" : "right");
   }
-  RCLCPP_INFO(node->get_logger(), "-------------------------------");
+  RCLCPP_INFO(logger, "-------------------------------");
 
-  // Creates publishers for color, left, right, left rectified, right rectified, depth, and disparity images
-  std::unique_ptr<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-    dai::ImgFrame>> colorPublish, leftPublish, rightPublish, leftRectPublish, rightRectPublish,
-    depthPublish;
-  std::unique_ptr<dai::rosBridge::BridgePublisher<stereo_msgs::msg::DisparityImage,
-    dai::ImgFrame>> dispPublish;
+  // Converters (declared before the publishers that use them, so they outlive them)
+  const std::string colorFrame = cfg.tfPrefix + "_rgb_camera_optical_frame";
+  const std::string leftFrame = cfg.tfPrefix + "_left_camera_optical_frame";
+  const std::string rightFrame = cfg.tfPrefix + "_right_camera_optical_frame";
+  oak_d_camera::ColorConverter colorConverter(colorFrame);
+  dai::rosBridge::ImageConverter colorInfoConverter(colorFrame, false);  // only for camera_info
+  dai::rosBridge::ImageConverter leftConverter(leftFrame, true);
+  dai::rosBridge::ImageConverter rightConverter(rightFrame, true);
+  dai::rosBridge::ImageConverter depthConverter(cfg.alignToColor() ? colorFrame : rightFrame, true);
 
-  // Creates image converters for color, left, right, and depth images
-  dai::rosBridge::ImageConverter colorConverter(tfPrefix + "_rgb_camera_optical_frame", false);
-  dai::rosBridge::ImageConverter leftConverter(tfPrefix + "_left_camera_optical_frame", true);
-  dai::rosBridge::ImageConverter rightConverter(tfPrefix + "_right_camera_optical_frame", true);
-  dai::rosBridge::ImageConverter depthConverter = pc_color ? colorConverter : rightConverter;
-  dai::rosBridge::DisparityConverter dispConverter(tfPrefix + "_right_camera_optical_frame", 880,
-    7.5, 20, 2000);
 
-  // Creates camera info for color, left, right, and depth images
-  auto colorCameraInfo = colorConverter.calibrationToCameraInfo(calibrationHandler,
-    dai::CameraBoardSocket::CAM_A, colorWidth, colorHeight);
-  auto leftCameraInfo = leftConverter.calibrationToCameraInfo(calibrationHandler,
-    dai::CameraBoardSocket::CAM_B, monoWidth, monoHeight);
-  auto rightCameraInfo = leftConverter.calibrationToCameraInfo(calibrationHandler,
-    dai::CameraBoardSocket::CAM_C, monoWidth, monoHeight);
-  auto depthCameraInfo = pc_color ? colorCameraInfo : rightCameraInfo;
+  // Camera info
+  auto colorCameraInfo = colorInfoConverter.calibrationToCameraInfo(
+    calibrationHandler, dai::CameraBoardSocket::CAM_A, preset.width, preset.height);
+  auto leftCameraInfo = leftConverter.calibrationToCameraInfo(
+    calibrationHandler, dai::CameraBoardSocket::CAM_B, monoWidth, monoHeight);
+  auto rightCameraInfo = rightConverter.calibrationToCameraInfo(
+    calibrationHandler, dai::CameraBoardSocket::CAM_C, monoWidth, monoHeight);
+  // Disparity message. fix_disparity false: depthai_bridge as it is (focal 880 px, baseline 7.5 cm,
+  // 20-2000 cm), which publishes wrong values: the baseline is divided twice (t is 100 times too
+  // small), the focal length is not the one of this camera and the subpixel scale does not match.
+  // fix_disparity true: focal length (pixels) and baseline (m) of this unit from its calibration,
+  // written over the message after the conversion.
+  const float disparityFocal = rightCameraInfo.p[0];
+  const float disparityBaseline = calibrationHandler.getBaselineDistance(
+    dai::CameraBoardSocket::CAM_C, dai::CameraBoardSocket::CAM_B, false) / 100.0f;
+  constexpr float kMinDepth = 0.2f, kMaxDepth = 20.0f;  // m
+  dai::rosBridge::DisparityConverter dispConverter(rightFrame, 880, 7.5, 20, 2000);
+  const bool fixDisparity = cfg.fix_disparity;
+  auto depthCameraInfo = cfg.alignToColor() ? colorCameraInfo : rightCameraInfo;
 
-  // Converts and publishes Color images to ROS
-  auto colorQueue = device.getOutputQueue("color", 30, false);
-  colorPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-      dai::ImgFrame>>(
-    colorQueue,
-    node,
-    std::string("color/image"),
-    std::bind(&dai::rosBridge::ImageConverter::toRosMsg,
-                    &colorConverter,  // since the converter has the same frame name
-                                    // and image type is also same we can reuse it
-                    std::placeholders::_1,
-                    std::placeholders::_2),
-    30,
-    colorCameraInfo,
-    "color");
+  // Publishers (one independent topic per stream)
+  std::vector<std::unique_ptr<ImagePublisher>> imagePublishers;
+  std::unique_ptr<DisparityPublisher> disparityPublisher;
+  std::unique_ptr<ImuPublisher> imuPublisher;
+  std::unique_ptr<dai::rosBridge::ImuConverter> imuConverter;
 
-  colorPublish->addPublisherCallback(); // addPublisherCallback works only when the dataqueue is non blocking.
+  auto addImage = [&](
+    const char * queue, const std::string & topic, ImagePublisher::Converter converter,
+    const sensor_msgs::msg::CameraInfo & info, const std::string & cameraName) {
+      imagePublishers.push_back(std::make_unique<ImagePublisher>(
+        device.getOutputQueue(queue, kImageQueueSize, false), node, topic, std::move(converter),
+        kImagePublishDepth, cameraName, info));
+    };
+  auto bridge = [](dai::rosBridge::ImageConverter & converter) -> ImagePublisher::Converter {
+      return [&converter](const std::shared_ptr<dai::ImgFrame> & f) {
+               return converter.toRosMsgRawPtr(f);
+             };
+    };
 
-  if (use_lr_raw) {
-    // Converts and publishes left and right raw images to ROS
-    auto leftQueue = device.getOutputQueue("left", 30, false);
-    leftPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-        dai::ImgFrame>>(
-      leftQueue,
-      node,
-      std::string("left/image"),
-      std::bind(&dai::rosBridge::ImageConverter::toRosMsg, &leftConverter, std::placeholders::_1,
-                std::placeholders::_2),
-      30,
-      leftCameraInfo,
-      "left");
-
-    leftPublish->addPublisherCallback();
-
-    auto rightQueue = device.getOutputQueue("right", 30, false);
-    rightPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-        dai::ImgFrame>>(
-      rightQueue,
-      node,
-      std::string("right/image"),
-      std::bind(&dai::rosBridge::ImageConverter::toRosMsg, &rightConverter, std::placeholders::_1,
-                std::placeholders::_2),
-      30,
-      rightCameraInfo,
-      "right");
-
-    rightPublish->addPublisherCallback();
+  if (cfg.use_color) {
+    addImage("color", "color/image",
+      [&colorConverter](const std::shared_ptr<dai::ImgFrame> & f) {
+        return colorConverter.convert(f);
+      }, colorCameraInfo, "color");
   }
-
-  if (use_depth || use_disparity || use_lr_raw) { // Note: It is necessary to publish rectified images when publishing raw images
-    // Converts and publishes rectified left and right images to ROS
-    auto leftRectQueue = device.getOutputQueue("left_rect", 30, false);
-    leftRectPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-        dai::ImgFrame>>(
-      leftRectQueue,
-      node,
-      std::string("left_rect/image"),
-      std::bind(&dai::rosBridge::ImageConverter::toRosMsg, &leftConverter, std::placeholders::_1,
-                std::placeholders::_2),
-      30,
-      leftCameraInfo,
-      "left_rect");
-
-    leftRectPublish->addPublisherCallback();
-
-    auto rightRectQueue = device.getOutputQueue("right_rect", 30, false);
-    rightRectPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-        dai::ImgFrame>>(
-      rightRectQueue,
-      node,
-      std::string("right_rect/image"),
-      std::bind(&dai::rosBridge::ImageConverter::toRosMsg, &rightConverter, std::placeholders::_1,
-                std::placeholders::_2),
-      30,
-      rightCameraInfo,
+  if (cfg.use_raw) {
+    addImage("left", "left/image", bridge(leftConverter), leftCameraInfo, "left");
+    addImage("right", "right/image", bridge(rightConverter), rightCameraInfo, "right");
+  }
+  if (cfg.use_rect) {
+    addImage("left_rect", "left_rect/image", bridge(leftConverter), leftCameraInfo, "left_rect");
+    addImage("right_rect", "right_rect/image", bridge(rightConverter), rightCameraInfo,
       "right_rect");
-
-    rightRectPublish->addPublisherCallback();
+  }
+  if (cfg.use_depth) {
+    addImage("depth", "stereo/depth", bridge(depthConverter), depthCameraInfo, "stereo");
+  }
+  if (cfg.use_disparity) {
+    disparityPublisher = std::make_unique<DisparityPublisher>(
+      device.getOutputQueue("disparity", kImageQueueSize, false), node, "stereo/disparity",
+      [&dispConverter, fixDisparity, disparityFocal, disparityBaseline](
+        const std::shared_ptr<dai::ImgFrame> & f) {
+        std::deque<stereo_msgs::msg::DisparityImage> msgs;
+        dispConverter.toRosMsg(f, msgs);
+        auto msg = std::move(msgs.front());
+        if (fixDisparity) {
+          msg.f = disparityFocal;
+          msg.t = disparityBaseline;
+          msg.min_disparity = disparityFocal * disparityBaseline / kMaxDepth;
+          msg.max_disparity = disparityFocal * disparityBaseline / kMinDepth;
+        }
+        return msg;
+      }, kImagePublishDepth, "disparity", rightCameraInfo);
+  }
+  if (cfg.use_imu) {
+    imuConverter = std::make_unique<dai::rosBridge::ImuConverter>(
+      cfg.tfPrefix + "_imu_frame", dai::ros::ImuSyncMethod::LINEAR_INTERPOLATE_GYRO, 0.0, 0.02);
+    imuPublisher = std::make_unique<ImuPublisher>(
+      device.getOutputQueue("imu", kImuQueueSize, false), node, std::string("imu"),
+      std::bind(&dai::rosBridge::ImuConverter::toRosMsg, imuConverter.get(),
+        std::placeholders::_1, std::placeholders::_2),
+      kImuPublishDepth, "", "imu");
+    imuPublisher->addPublisherCallback();
   }
 
-  if (use_depth) {
-    // Converts and publishes depth image to ROS
-    auto stereoQueue = device.getOutputQueue("depth", 30, false);
-    depthPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Image,
-        dai::ImgFrame>>(
-      stereoQueue,
-      node,
-      std::string("stereo/depth"),
-      std::bind(&dai::rosBridge::ImageConverter::toRosMsg,
-                      &depthConverter,  // since the converter has the same frame name
-                                        // and image type is also same we can reuse it
-                      std::placeholders::_1,
-                      std::placeholders::_2),
-      30,
-      depthCameraInfo,
-      "stereo");
-
-    depthPublish->addPublisherCallback();
+  // Declared after every converter/publisher so it is destroyed first: it stops the DepthAI
+  // reading threads before the objects used by their callbacks disappear.
+  QueueCloser queueCloser;
+  for (const auto & name : device.getOutputQueueNames()) {
+    queueCloser.queues->push_back(device.getOutputQueue(name));
   }
+  rclcpp::contexts::get_global_default_context()->add_pre_shutdown_callback(
+    [queues = queueCloser.queues]() {QueueCloser::closeAll(queues);});
 
-  if (use_disparity) {
-    // Converts and publishes disparity image to ROS
-    auto stereoQueueDisp = device.getOutputQueue("disparity", 30, false);
-    dispPublish = std::make_unique<dai::rosBridge::BridgePublisher<stereo_msgs::msg::DisparityImage,
-        dai::ImgFrame>>(
-      stereoQueueDisp,
-      node,
-      std::string("stereo/disparity"),
-      std::bind(&dai::rosBridge::DisparityConverter::toRosMsg, &dispConverter,
-                std::placeholders::_1, std::placeholders::_2),
-      30,
-      rightCameraInfo,
-      "stereo");
+  // Watchdog: if the camera is lost (USB unplugged, firmware crash...) DepthAI closes the device
+  // and the queues stop producing frames. Report it and exit instead of staying silent.
+  bool cameraLost = false;
+  auto watchdog = node->create_wall_timer(kWatchdogPeriod, [&]() {
+        bool lost = device.isClosed();
+        for (const auto & pub : imagePublishers) {
+          lost = lost || pub->secondsSinceLastFrame() > kStreamTimeout;
+        }
+        if (disparityPublisher) {
+          lost = lost || disparityPublisher->secondsSinceLastFrame() > kStreamTimeout;
+        }
+        if (lost) {
+          RCLCPP_FATAL(logger,
+            "Connection with the camera lost (USB unplugged, camera error or no frames for %.0f s). "
+            "Exiting.", kStreamTimeout);
+          cameraLost = true;
+          rclcpp::shutdown();
+        }
+      });
 
-    dispPublish->addPublisherCallback();
-  }
-
-
-  // IMU
-  dai::ros::ImuSyncMethod imuMode = static_cast<dai::ros::ImuSyncMethod>(1);
-  dai::rosBridge::ImuConverter imuConverter(tfPrefix + "_imu_frame", imuMode, 0.0, 0.02);
-  auto imuQueue = device.getOutputQueue("imu", 30, false);
-
-  std::unique_ptr<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Imu,
-    dai::IMUData>> imuPublish = std::make_unique<dai::rosBridge::BridgePublisher<sensor_msgs::msg::Imu,
-      dai::IMUData>>(
-      imuQueue,
-      node,
-      std::string("imu"),
-      std::bind(&dai::rosBridge::ImuConverter::toRosMsg, &imuConverter, std::placeholders::_1,
-    std::placeholders::_2),
-      30,
-      "",
-      "imu");
-
-  imuPublish->addPublisherCallback();
-
-
-  // Spins the node
+  // Spins the node. Publishing is done by the DepthAI callback threads.
   rclcpp::spin(node);
-  rclcpp::shutdown();
 
-  return 0;
+  return cameraLost ? 2 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  auto node = rclcpp::Node::make_shared("camera_node");
+
+  int ret = 0;
+  try {
+    ret = run(node);
+  } catch (const std::exception & e) {
+    RCLCPP_FATAL(node->get_logger(), "Camera node failed: %s", e.what());
+    ret = 1;
+  }
+  rclcpp::shutdown();
+  return ret;
 }

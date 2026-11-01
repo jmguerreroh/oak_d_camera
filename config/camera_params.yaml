@@ -1,0 +1,59 @@
+# Parameters of the OAK-D camera (camera_node and camera.launch.py). This file is the only place
+# with the default values: every parameter must be present.
+#
+# Edit it to change the default behaviour of `ros2 launch oak_d_camera camera.launch.py`.
+# Any value can still be overridden for a single run from the command line, e.g.
+#   ros2 launch oak_d_camera camera.launch.py color_resolution:=360p use_raw:=true
+# To use your own copy of this file:
+#   ros2 launch oak_d_camera camera.launch.py params_file:=/path/to/my_params.yaml
+#
+# Every stream is independent: only the streams set to true are captured and sent through the USB.
+/**:
+  ros__parameters:
+    # --- Streams (each one is published in its own topic) ---
+    use_color: true               # color/image
+    use_depth: true               # stereo/depth (16UC1, millimeters)
+    use_pointcloud: true          # stereo/points (needs use_color and use_depth)
+    use_raw: false                # left/image and right/image (unrectified)
+    use_rect: false               # left_rect/image and right_rect/image (rectified)
+    use_disparity: false          # stereo/disparity
+    fix_disparity: false          # false: stereo/disparity as depthai_bridge publishes it (focal length,
+                                  # baseline and scale do not match the calibration).
+                                  # true: values from the calibration of the camera
+    use_imu: false                # imu (raw accelerometer and gyroscope, no orientation)
+    use_imu_orientation: false    # imu/data: the IMU with orientation, estimated on the computer (needs use_imu)
+
+    # --- Image size and rate ---
+    color_resolution: 720p        # 1080p, 720p, 540p or 360p
+    fps: 30                       # Frames per second of all the cameras (1-60)
+
+    # --- Depth ---
+    # With use_color the depth is aligned to the color camera: same frame
+    # (<tf_prefix>_rgb_camera_optical_frame), size (color_resolution) and camera_info as color/image,
+    # so depth and point cloud match the color image pixel by pixel. At 1080p the point cloud only
+    # reaches ~4 Hz; at 720p or less it runs at 25-30 Hz.
+    # Without use_color the depth is aligned to the right camera (640x480).
+    lr_check: true                # Left-right consistency check
+    extended_disparity: false     # Shorter minimum distance (cannot be used with subpixel)
+    subpixel: true                # Better accuracy at long range (cannot be used with extended_disparity)
+    confidence_threshold: 200     # 0-255
+    lr_check_threshold: 5         # 0-255
+
+    # --- TF frames ---
+    tf_prefix: oak                # Prefix of the camera frames (oak_rgb_camera_optical_frame, ...)
+
+    # --- Launch options (used by camera.launch.py, ignored by the node) ---
+    use_stand: true              # Mount the camera on the printable stand (OAK-D Lite only)
+    namespace: oak                # Namespace of the topics (/oak/color/image, ...). Empty: topics in the root
+    use_rviz: true                # Open RViz
+    respawn: false                # Restart the camera node if the camera is lost
+    camera_model: OAK-D-LITE      # OAK-D or OAK-D-LITE
+    parent_frame: oak_parent_frame  # Frame the camera (or the stand) is placed in: robot base, table...
+    base_frame: oak_base_frame    # Base frame of the camera
+    # Pose of the camera (or of the stand if use_stand is true) in parent_frame, in meters and radians
+    cam_pos_x: 0.0
+    cam_pos_y: 0.0
+    cam_pos_z: 0.0
+    cam_roll: 0.0
+    cam_pitch: 0.0
+    cam_yaw: 0.0

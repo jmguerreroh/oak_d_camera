@@ -82,9 +82,10 @@
 			<xacro:property name="imu_offset_x" value="0.0" />
 			<xacro:property name="imu_offset_y" value="-0.015" />
 			<xacro:property name="imu_offset_z" value="-0.013662" />
-			<xacro:property name="imu_r" value="0.0" />
-			<xacro:property name="imu_p" value="${M_PI/2.0}" />
-			<xacro:property name="imu_y" value="0.0" />
+			<!-- Measured with gravity on a real unit: IMU x = right, y = up, z = backwards -->
+			<xacro:property name="imu_r" value="${M_PI/2.0}" />
+			<xacro:property name="imu_p" value="0.0" />
+			<xacro:property name="imu_y" value="${-M_PI/2.0}" />
 		</xacro:if>
 
 		<xacro:if value="${model == 'OAK-D-PRO'}">

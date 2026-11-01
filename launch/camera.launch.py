@@ -1,291 +1,214 @@
 import os
+import re
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription, launch_description_sources
-from launch.actions import IncludeLaunchDescription
-from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration, PythonExpression
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
 import launch_ros.actions
 import launch_ros.descriptions
+import yaml
+
+# Every parameter lives in config/camera_params.yaml (the only place with default values). A launch
+# argument with the same name overrides the value for a single run; empty means "use the file".
+# NODE_PARAMS are read by camera_node; LAUNCH_PARAMS only by this launch file.
+NODE_PARAMS = {
+    'use_color': ('bool', 'Publish the color image (color/image).'),
+    'use_depth': ('bool', 'Publish the depth image (stereo/depth). Aligned to the color camera if use_color, else to the right camera.'),
+    'use_raw': ('bool', 'Publish the left and right raw (unrectified) images (left/image, right/image).'),
+    'use_rect': ('bool', 'Publish the left and right rectified images (left_rect/image, right_rect/image).'),
+    'use_disparity': ('bool', 'Publish the disparity image (stereo/disparity).'),
+    'fix_disparity': ('bool', 'false: stereo/disparity as depthai_bridge publishes it (wrong focal length, baseline and scale). true: calibrated values (correct).'),
+    'use_imu': ('bool', 'Publish the IMU (imu).'),
+    'color_resolution': ('str', 'Color image (and aligned depth) size: 1080p, 720p, 540p or 360p. Smaller is faster.'),
+    'fps': ('int', 'Frames per second of all the cameras (1-60).'),
+    'lr_check': ('bool', 'Left-right consistency check of the stereo depth.'),
+    'extended_disparity': ('bool', 'Extended disparity (shorter minimum distance). Cannot be used with subpixel.'),
+    'subpixel': ('bool', 'Subpixel disparity (better accuracy at long range). Cannot be used with extended_disparity.'),
+    'confidence_threshold': ('int', 'Confidence threshold of the stereo depth (0-255).'),
+    'lr_check_threshold': ('int', 'Left-right consistency check threshold (0-255).'),
+    'tf_prefix': ('str', 'Prefix of the camera TF frames.'),
+}
+LAUNCH_PARAMS = {
+    'use_imu_orientation': ('bool', 'Publish imu/data: the IMU with the orientation estimated on the computer (Madgwick filter). Needs use_imu.'),
+    'use_pointcloud': ('bool', 'Publish the point cloud (stereo/points). Needs use_color and use_depth.'),
+    'use_stand': ('bool', 'Mount the camera on the printable stand (OAK-D Lite only).'),
+    'namespace': ('str', 'Namespace of the topics, e.g. oak gives /oak/color/image. Empty: no namespace.'),
+    'use_rviz': ('bool', 'Open RViz.'),
+    'respawn': ('bool', 'Restart the camera node automatically if it exits (e.g. the USB cable was unplugged).'),
+    'camera_model': ('str', 'Camera model: OAK-D or OAK-D-LITE.'),
+    'parent_frame': ('str', 'Frame the camera (or the stand) is placed in, e.g. the robot base or the table.'),
+    'base_frame': ('str', 'Base frame of the camera.'),
+    'cam_pos_x': ('float', 'X of the camera (or of the stand with use_stand) in parent_frame, in meters.'),
+    'cam_pos_y': ('float', 'Y of the camera (or of the stand with use_stand) in parent_frame, in meters.'),
+    'cam_pos_z': ('float', 'Z of the camera (or of the stand with use_stand) in parent_frame, in meters.'),
+    'cam_roll': ('float', 'Roll of the camera (or of the stand with use_stand) in parent_frame, in radians.'),
+    'cam_pitch': ('float', 'Pitch of the camera (or of the stand with use_stand) in parent_frame, in radians.'),
+    'cam_yaw': ('float', 'Yaw of the camera (or of the stand with use_stand) in parent_frame, in radians.'),
+}
+ALL_PARAMS = {**NODE_PARAMS, **LAUNCH_PARAMS}
+CAMERA_MODELS = ('OAK-D', 'OAK-D-LITE')
+
+
+def _cast(name, value):
+    """Converts a value read from the YAML file or the command line to the type of the parameter."""
+    kind = ALL_PARAMS[name][0]
+    if kind == 'str':
+        return str(value)
+    if kind == 'int':
+        return int(value)
+    if kind == 'float':
+        return float(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ('true', '1', 'yes', 'on')
+    return bool(value)
+
+
+def load_params(params_file, overrides=None):
+    """Parameters of the node and of the launch: YAML file < overrides (command line)."""
+    params = {}
+    with open(params_file) as f:
+        content = yaml.safe_load(f) or {}
+    for node_params in content.values():
+        params.update((node_params or {}).get('ros__parameters', {}))
+    params.update(overrides or {})
+    missing = [name for name in ALL_PARAMS if name not in params]
+    if missing:
+        raise RuntimeError(
+            f'Missing parameters in {params_file}: {", ".join(missing)}. '
+            'Start from the config/camera_params.yaml of the package.')
+    return {name: _cast(name, params[name]) for name in ALL_PARAMS}
+
+
+def _namespace(params):
+    """Namespace of the camera nodes: None when empty (topics in the root)."""
+    return params['namespace'].strip('/') or None
+
+
+def check_params(params):
+    """Raises an error for invalid combinations (the node checks its own parameters too)."""
+    if not re.fullmatch(r'[A-Za-z0-9_/]*', params['namespace']):
+        raise RuntimeError(
+            f'Invalid namespace {params["namespace"]}: only letters, numbers, _ and / are allowed')
+    if params['camera_model'] not in CAMERA_MODELS:
+        raise RuntimeError(
+            f'Invalid camera_model {params["camera_model"]}. Valid models: {", ".join(CAMERA_MODELS)}')
+    if params['use_stand'] and params['camera_model'] != 'OAK-D-LITE':
+        raise RuntimeError('use_stand is only available for the OAK-D-LITE')
+    if params['use_imu_orientation'] and not params['use_imu']:
+        raise RuntimeError('use_imu_orientation needs use_imu')
+    if params['use_pointcloud'] and not (params['use_color'] and params['use_depth']):
+        raise RuntimeError('use_pointcloud needs use_color and use_depth')
+
+
+def cloud_components(params):
+    """Names of the depth_image_proc components that generate the point cloud."""
+    if params['use_pointcloud'] and params['use_color'] and params['use_depth']:
+        return ['convert_metric_node', 'point_cloud_xyzrgb_node']
+    return []
+
+
+def _cloud_nodes(namespace):
+    return {
+        'convert_metric_node': launch_ros.descriptions.ComposableNode(
+            package='depth_image_proc',
+            plugin='depth_image_proc::ConvertMetricNode',
+            name='convert_metric_node',
+            namespace=namespace,
+            remappings=[('image_raw', 'stereo/depth'),
+                        ('camera_info', 'stereo/camera_info'),
+                        ('image', 'stereo/converted_depth')]),
+        'point_cloud_xyzrgb_node': launch_ros.descriptions.ComposableNode(
+            package='depth_image_proc',
+            plugin='depth_image_proc::PointCloudXyzrgbNode',
+            name='point_cloud_xyzrgb_node',
+            namespace=namespace,
+            remappings=[('depth_registered/image_rect', 'stereo/converted_depth'),
+                        ('rgb/image_rect_color', 'color/image'),
+                        ('rgb/camera_info', 'color/camera_info'),
+                        ('points', 'stereo/points')]),
+    }
+
+
+def launch_setup(context, *args, **kwargs):
+    share = get_package_share_directory('oak_d_camera')
+    params_file = LaunchConfiguration('params_file').perform(context)
+
+    # Only the arguments given in the command line override the YAML file
+    overrides = {}
+    for name in ALL_PARAMS:
+        value = LaunchConfiguration(name).perform(context)
+        if value != '':
+            overrides[name] = value
+    params = load_params(params_file, overrides)
+    check_params(params)
+    node_overrides = {name: params[name] for name in overrides if name in NODE_PARAMS}
+
+    camera_node = launch_ros.actions.Node(
+        package='oak_d_camera', executable='camera_node',
+        namespace=_namespace(params),
+        output='screen',
+        respawn=params['respawn'],
+        respawn_delay=2.0,
+        parameters=[params_file] + ([node_overrides] if node_overrides else []))
+
+    urdf_launch = IncludeLaunchDescription(
+        launch_description_sources.PythonLaunchDescriptionSource(
+            os.path.join(share, 'launch', 'urdf_launch.py')),
+        launch_arguments={
+            'tf_prefix': params['tf_prefix'],
+            'camera_model': params['camera_model'],
+            'base_frame': params['base_frame'],
+            'parent_frame': params['parent_frame'],
+            'cam_pos_x': str(params['cam_pos_x']),
+            'cam_pos_y': str(params['cam_pos_y']),
+            'cam_pos_z': str(params['cam_pos_z']),
+            'cam_roll': str(params['cam_roll']),
+            'cam_pitch': str(params['cam_pitch']),
+            'cam_yaw': str(params['cam_yaw']),
+            'use_stand': 'true' if params['use_stand'] else 'false'}.items())
+
+    actions = [camera_node, urdf_launch]
+    components = cloud_components(params)
+    if components:
+        nodes = _cloud_nodes(_namespace(params) or '')
+        actions.append(launch_ros.actions.ComposableNodeContainer(
+            name='container',
+            namespace=_namespace(params) or '',
+            package='rclcpp_components',
+            executable='component_container',
+            composable_node_descriptions=[nodes[n] for n in components],
+            output='screen'))
+    if params['use_imu_orientation']:
+        # The IMU of the OAK-D / OAK-D Lite (BMI270) only gives raw data: the orientation is estimated here
+        actions.append(launch_ros.actions.Node(
+            package='imu_filter_madgwick', executable='imu_filter_madgwick_node',
+            namespace=_namespace(params),
+            output='screen',
+            parameters=[{'use_mag': False, 'publish_tf': False, 'world_frame': 'enu'}],
+            remappings=[('imu/data_raw', 'imu')]))
+    if params['use_rviz']:
+        actions.append(launch_ros.actions.Node(
+            package='rviz2', executable='rviz2', output='screen',
+            namespace=_namespace(params),
+            # The TF topics are global (the frames have their own prefix)
+            remappings=[('tf', '/tf'), ('tf_static', '/tf_static')],
+            # Fixed frame = parent_frame, so changing the pose of the camera (cam_pos_*) is visible
+            arguments=['--display-config', os.path.join(share, 'rviz', 'camera.rviz'),
+                       '--fixed-frame', params['parent_frame']]))
+    return actions
 
 
 def generate_launch_description():
-    default_rviz = os.path.join(get_package_share_directory('oak_d_camera'),
-                                'rviz', 'camera.rviz')
-    urdf_launch_dir = os.path.join(get_package_share_directory('oak_d_camera'), 'launch')
-
-
-    camera_model = LaunchConfiguration('camera_model',  default = 'OAK-D-LITE')
-    tf_prefix    = LaunchConfiguration('tf_prefix',     default = 'oak')
-    base_frame   = LaunchConfiguration('base_frame',    default = 'oak-d_frame')
-    parent_frame = LaunchConfiguration('parent_frame',  default = 'oak-d-base-frame')
-
-    cam_pos_x  = LaunchConfiguration('cam_pos_x',     default = '0.0')
-    cam_pos_y  = LaunchConfiguration('cam_pos_y',     default = '0.0')
-    cam_pos_z  = LaunchConfiguration('cam_pos_z',     default = '0.0')
-    cam_roll   = LaunchConfiguration('cam_roll',      default = '0.0')
-    cam_pitch  = LaunchConfiguration('cam_pitch',     default = '0.0')
-    cam_yaw    = LaunchConfiguration('cam_yaw',       default = '0.0')
-
-    lrcheck         = LaunchConfiguration('lrcheck',        default = True)
-    extended        = LaunchConfiguration('extended',       default = False)
-    subpixel        = LaunchConfiguration('subpixel',       default = True)
-    confidence      = LaunchConfiguration('confidence',     default = 200)
-    LRchecktresh    = LaunchConfiguration('LRchecktresh',   default = 5)
-    use_rviz        = LaunchConfiguration('use_rviz',       default = True)
-    use_depth       = LaunchConfiguration('use_depth',      default = True)
-    use_disparity   = LaunchConfiguration('use_disparity',  default = True)
-    use_lr_raw      = LaunchConfiguration('use_lr_raw',     default = True)
-    use_pointcloud  = LaunchConfiguration('use_pointcloud', default = True)
-    pc_color        = LaunchConfiguration('pc_color',       default = True)
-    only_color        = LaunchConfiguration('only_color',       default = False)
-    use_base        = LaunchConfiguration('use_base',       default = False)
-
-
-    declare_camera_model_cmd = DeclareLaunchArgument(
-        'camera_model',
-        default_value=camera_model,
-        description='The model of the camera. Using a wrong camera model can disable camera features. Valid models: `OAK-D, OAK-D-LITE`.')
-
-    declare_tf_prefix_cmd = DeclareLaunchArgument(
-        'tf_prefix',
-        default_value=tf_prefix,
-        description='The name of the camera. It can be different from the camera model and it will be used in naming TF.')
-
-    declare_base_frame_cmd = DeclareLaunchArgument(
-        'base_frame',
-        default_value=base_frame,
-        description='Name of the base link.')
-
-    declare_parent_frame_cmd = DeclareLaunchArgument(
-        'parent_frame',
-        default_value=parent_frame,
-        description='Name of the parent link from other a robot TF for example that can be connected to the base of the OAK.')
-
-    declare_pos_x_cmd = DeclareLaunchArgument(
-        'cam_pos_x',
-        default_value=cam_pos_x,
-        description='Position X of the camera with respect to the base frame.')
-
-    declare_pos_y_cmd = DeclareLaunchArgument(
-        'cam_pos_y',
-        default_value=cam_pos_y,
-        description='Position Y of the camera with respect to the base frame.')
-
-    declare_pos_z_cmd = DeclareLaunchArgument(
-        'cam_pos_z',
-        default_value=cam_pos_z,
-        description='Position Z of the camera with respect to the base frame.')
-
-    declare_roll_cmd = DeclareLaunchArgument(
-        'cam_roll',
-        default_value=cam_roll,
-        description='Roll orientation of the camera with respect to the base frame.')
-
-    declare_pitch_cmd = DeclareLaunchArgument(
-        'cam_pitch',
-        default_value=cam_pitch,
-        description='Pitch orientation of the camera with respect to the base frame.')
-
-    declare_yaw_cmd = DeclareLaunchArgument(
-        'cam_yaw',
-        default_value=cam_yaw,
-        description='Yaw orientation of the camera with respect to the base frame.')
-
-    declare_lrcheck_cmd = DeclareLaunchArgument(
-        'lrcheck',
-        default_value=lrcheck,
-        description='The name of the camera. It can be different from the camera model and it will be used as node `namespace`.')
-
-    declare_extended_cmd = DeclareLaunchArgument(
-        'extended',
-        default_value=extended,
-        description='The name of the camera. It can be different from the camera model and it will be used as node `namespace`.')
-
-    declare_subpixel_cmd = DeclareLaunchArgument(
-        'subpixel',
-        default_value=subpixel,
-        description='The name of the camera. It can be different from the camera model and it will be used as node `namespace`.')
-
-    declare_confidence_cmd = DeclareLaunchArgument(
-        'confidence',
-        default_value=confidence,
-        description='The name of the camera. It can be different from the camera model and it will be used as node `namespace`.')
-
-    declare_LRchecktresh_cmd = DeclareLaunchArgument(
-        'LRchecktresh',
-        default_value=LRchecktresh,
-        description='The name of the camera. It can be different from the camera model and it will be used as node `namespace`.')
-
-    declare_use_rviz_cmd = DeclareLaunchArgument(
-        'use_rviz',
-        default_value=use_rviz,
-        description='When True create a RVIZ window.')
-
-    declare_use_depth_cmd = DeclareLaunchArgument(
-        'use_depth',
-        default_value=use_depth,
-        description='Use depth image.')
-
-    declare_use_disparity_cmd = DeclareLaunchArgument(
-        'use_disparity',
-        default_value=use_disparity,
-        description='Use disparity image.')
-
-    declare_use_lr_raw_cmd = DeclareLaunchArgument(
-        'use_lr_raw',
-        default_value=use_lr_raw,
-        description='Use left and right raw images.')
-
-    declare_use_pointcloud_cmd = DeclareLaunchArgument(
-        'use_pointcloud',
-        default_value=use_pointcloud,
-        description='Use point cloud.')
-
-    declare_point_cloud_color_cmd = DeclareLaunchArgument(
-        'pc_color',
-        default_value=pc_color,
-        description='Use color in the point cloud.')
-
-    declare_only_color_cmd = DeclareLaunchArgument(
-        'only_color',
-        default_value=only_color,
-        description='Use only Color image.')
-
-    declare_use_base_cmd = DeclareLaunchArgument(
-        'use_base',
-        default_value=use_base,
-        description='Use base description.')
-
-    urdf_launch = IncludeLaunchDescription(
-                            launch_description_sources.PythonLaunchDescriptionSource(
-                                    os.path.join(urdf_launch_dir, 'urdf_launch.py')),
-                            launch_arguments={'tf_prefix' : tf_prefix,
-                                              'camera_model': camera_model,
-                                              'base_frame'  : base_frame,
-                                              'parent_frame': parent_frame,
-                                              'cam_pos_x'   : cam_pos_x,
-                                              'cam_pos_y'   : cam_pos_y,
-                                              'cam_pos_z'   : cam_pos_z,
-                                              'cam_roll'    : cam_roll,
-                                              'cam_pitch'   : cam_pitch,
-                                              'cam_yaw'     : cam_yaw,
-                                              'use_base'    : use_base}.items())
-
-
-    camera_node = launch_ros.actions.Node(
-            package='oak_d_camera', executable='camera_node',
-            output='screen',
-            parameters=[{'tf_prefix': tf_prefix},
-                        {'lrcheck': lrcheck},
-                        {'extended': extended},
-                        {'subpixel': subpixel},
-                        {'confidence': confidence},
-                        {'LRchecktresh': LRchecktresh},
-                        {'use_depth': use_depth},
-                        {'use_disparity': use_disparity},
-                        {'use_lr_raw': use_lr_raw},
-                        {'use_pointcloud': use_pointcloud},
-                        {'pc_color': pc_color},
-                        {'only_color': only_color},
-                        {'use_pointcloud': use_pointcloud},
-                        {'pc_color': pc_color}])
-
-    metric_converter_node = launch_ros.descriptions.ComposableNode(
-                    package='depth_image_proc',
-                    plugin='depth_image_proc::ConvertMetricNode',
-                    name='convert_metric_node',
-                    remappings=[('image_raw', 'stereo/depth'),
-                                ('camera_info', 'stereo/camera_info'),
-                                ('image', 'stereo/converted_depth')],
-                    condition=IfCondition(
-                        PythonExpression(
-                            ["'", use_depth, "' == 'True' and '", use_pointcloud, "' == 'True' and '", only_color, "' == 'False'"]
-                        )
-                    )
-                )
-
-    point_cloud_color = launch_ros.descriptions.ComposableNode(
-                    package='depth_image_proc',
-                    plugin='depth_image_proc::PointCloudXyzrgbNode',
-                    name='point_cloud_xyzrgb_node',
-                    remappings=[('depth_registered/image_rect', 'stereo/converted_depth'),
-                                ('rgb/image_rect_color', 'color/image'),
-                                ('rgb/camera_info', 'color/camera_info'),
-                                ('points', 'stereo/points')],
-                    condition=IfCondition(
-                        PythonExpression(
-                            ["'", use_depth, "' == 'True' and '", use_pointcloud, "' == 'True' and '", pc_color, "' == 'True' and '", only_color, "' == 'False'"]
-                        )
-                    )
-                )
-
-    point_cloud_intensity = launch_ros.descriptions.ComposableNode(
-                package='depth_image_proc',
-                plugin='depth_image_proc::PointCloudXyziNode',
-                name='point_cloud_xyzi',
-                remappings=[('depth/image_rect', 'stereo/converted_depth'),
-                            ('intensity/image_rect', 'right_rect/image'),
-                            ('intensity/camera_info', 'right_rect/camera_info'),
-                            ('points', 'stereo/points')],
-                condition=IfCondition(
-                    PythonExpression(
-                        ["'", use_depth, "' == 'True' and '", use_pointcloud, "' == 'True' and '", pc_color, "' == 'False' and '", only_color, "' == 'False'"]
-                    )
-                )
-            )
-
-    point_cloud_container = launch_ros.actions.ComposableNodeContainer(
-                name='container',
-                namespace='',
-                package='rclcpp_components',
-                executable='component_container',
-                composable_node_descriptions=[
-                    # Driver itself
-                    metric_converter_node,
-                    point_cloud_color,
-                    point_cloud_intensity,
-                ],
-                output='screen',)
-
-    rviz_node = launch_ros.actions.Node(
-            package='rviz2', executable='rviz2', output='screen',
-            arguments=['--display-config', default_rviz],
-            condition=IfCondition(use_rviz))
-
-
-    ld = LaunchDescription()
-    ld.add_action(declare_tf_prefix_cmd)
-    ld.add_action(declare_camera_model_cmd)
-
-    ld.add_action(declare_base_frame_cmd)
-    ld.add_action(declare_parent_frame_cmd)
-
-    ld.add_action(declare_pos_x_cmd)
-    ld.add_action(declare_pos_y_cmd)
-    ld.add_action(declare_pos_z_cmd)
-    ld.add_action(declare_roll_cmd)
-    ld.add_action(declare_pitch_cmd)
-    ld.add_action(declare_yaw_cmd)
-
-    ld.add_action(declare_lrcheck_cmd)
-    ld.add_action(declare_extended_cmd)
-    ld.add_action(declare_subpixel_cmd)
-    ld.add_action(declare_confidence_cmd)
-    ld.add_action(declare_LRchecktresh_cmd)
-    ld.add_action(declare_use_rviz_cmd)
-    ld.add_action(declare_use_depth_cmd)
-    ld.add_action(declare_use_disparity_cmd)
-    ld.add_action(declare_use_lr_raw_cmd)
-    ld.add_action(declare_use_pointcloud_cmd)
-    ld.add_action(declare_point_cloud_color_cmd)
-    ld.add_action(declare_only_color_cmd)
-    ld.add_action(declare_use_base_cmd)
-
-    ld.add_action(camera_node)
-    ld.add_action(urdf_launch)
-    ld.add_action(point_cloud_container)
-    ld.add_action(rviz_node)
-
+    share = get_package_share_directory('oak_d_camera')
+    arguments = [DeclareLaunchArgument(
+        'params_file', default_value=os.path.join(share, 'config', 'camera_params.yaml'),
+        description='YAML file with the parameters of the camera.')]
+    arguments += [
+        DeclareLaunchArgument(
+            name, default_value='', description=description + ' (default: params_file)')
+        for name, (_, description) in ALL_PARAMS.items()
+    ]
+    ld = LaunchDescription(arguments)
+    ld.add_action(OpaqueFunction(function=launch_setup))
     return ld

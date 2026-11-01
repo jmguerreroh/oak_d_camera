@@ -2,9 +2,9 @@
 <robot name="depthai_camera" xmlns:xacro="http://ros.org/wiki/xacro">
 
 	<xacro:arg name="camera_name" default="oak" />
-	<xacro:arg name="camera_model" default="OAK-D" />
-	<xacro:arg name="base_frame" default="oak-d_frame" />
-	<xacro:arg name="parent_frame" default="oak-d-base-frame" />
+	<xacro:arg name="camera_model" default="OAK-D-LITE" />
+	<xacro:arg name="base_frame" default="oak_base_frame" />
+	<xacro:arg name="parent_frame" default="oak_parent_frame" />
 	<xacro:arg name="cam_pos_x" default="0.0" />
 	<xacro:arg name="cam_pos_y" default="0.0" />
 	<xacro:arg name="cam_pos_z" default="0.0" />
@@ -12,25 +12,40 @@
 	<xacro:arg name="cam_pitch" default="0.0" />
 	<xacro:arg name="cam_yaw" default="0.0" />
 	<xacro:arg name="rs_compat" default="false" />
-    <xacro:arg name="use_base" default="false" />
+	<xacro:arg name="use_stand" default="false" />
 
 	<xacro:include filename="$(find oak_d_camera)/urdf/include/depthai_macro.urdf.xacro" />
-    <xacro:include filename="$(find oak_d_camera)/urdf/base_camera.urdf.xacro" />
+	<xacro:include filename="$(find oak_d_camera)/urdf/oak_d_lite_stand.urdf.xacro" />
 
-    <xacro:if value="$(arg use_base)">
-        <xacro:base camera_frame="$(arg parent_frame)" cam_pos_x="$(arg cam_pos_x)" cam_pos_y="$(arg cam_pos_y)" cam_pos_z="$(arg cam_pos_z)" cam_roll="$(arg cam_roll)" cam_pitch="$(arg cam_pitch)" cam_yaw="$(arg cam_yaw)" />
-    </xacro:if>
+	<xacro:property name="mount" value="$(arg camera_name)_mount" />
 
-    <xacro:unless value="$(arg use_base)">
-        <link name="$(arg parent_frame)" >
-			<pose xyz="$(arg cam_pos_x) $(arg cam_pos_y) $(arg cam_pos_z)" rpy="$(arg cam_roll) $(arg cam_pitch) $(arg cam_yaw)" />
-		</link>
-    </xacro:unless>
+	<!-- parent_frame is the frame the camera (or its stand) is placed in, e.g. the robot base or the
+	     table. cam_pos_* and cam_roll/pitch/yaw are the pose of the camera (or of the stand) in it. -->
+	<link name="$(arg parent_frame)" />
+	<link name="${mount}" />
 
-	<xacro:depthai_camera camera_name="$(arg camera_name)" parent="$(arg parent_frame)"
+	<!-- With the printable stand: parent_frame -> stand_base (table plane) -> camera (exact) -->
+	<xacro:if value="$(arg use_stand)">
+		<xacro:oak_d_lite_stand camera_name="$(arg camera_name)" parent="$(arg parent_frame)"
+			mount="${mount}"
+			x="$(arg cam_pos_x)" y="$(arg cam_pos_y)" z="$(arg cam_pos_z)"
+			roll="$(arg cam_roll)" pitch="$(arg cam_pitch)" yaw="$(arg cam_yaw)" />
+	</xacro:if>
+
+	<!-- Without the stand: parent_frame -> camera -->
+	<xacro:unless value="$(arg use_stand)">
+		<joint name="$(arg camera_name)_mount_joint" type="fixed">
+			<parent link="$(arg parent_frame)" />
+			<child link="${mount}" />
+			<origin xyz="$(arg cam_pos_x) $(arg cam_pos_y) $(arg cam_pos_z)"
+				rpy="$(arg cam_roll) $(arg cam_pitch) $(arg cam_yaw)" />
+		</joint>
+	</xacro:unless>
+
+	<xacro:depthai_camera camera_name="$(arg camera_name)" parent="${mount}"
 		camera_model="$(arg camera_model)" base_frame="$(arg base_frame)"
-		cam_pos_x="$(arg cam_pos_x)" cam_pos_y="$(arg cam_pos_y)" cam_pos_z="$(arg cam_pos_z)"
-		cam_roll="$(arg cam_roll)" cam_pitch="$(arg cam_pitch)" cam_yaw="$(arg cam_yaw)"
+		cam_pos_x="0" cam_pos_y="0" cam_pos_z="0"
+		cam_roll="0" cam_pitch="0" cam_yaw="0"
 		rs_compat="$(arg rs_compat)" />
 
 </robot>

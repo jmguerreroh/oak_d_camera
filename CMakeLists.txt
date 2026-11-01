@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10.2) 
 project(oak_d_camera VERSION 0.0.1 LANGUAGES CXX C)
 
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_compile_options(-g)
@@ -67,6 +67,7 @@ endmacro()
 
 dai_add_node_ros2(camera_node src/camera_publisher.cpp)
 
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY rviz DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY urdf DESTINATION share/${PROJECT_NAME})
@@ -75,6 +76,12 @@ install(DIRECTORY meshes DESTINATION share/${PROJECT_NAME})
 install(TARGETS
   camera_node
   DESTINATION lib/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_launch_files test/test_launch_files.py)
+  ament_add_pytest_test(test_urdf test/test_urdf.py)
+endif()
 
 ament_package()
 

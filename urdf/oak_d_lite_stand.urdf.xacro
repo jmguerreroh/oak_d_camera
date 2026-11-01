@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<!--
+  Printable stand for the OAK-D Lite (meshes/oak_d_lite_stand.stl, PLA, no supports).
+
+  The camera is screwed to the back plate with two M4x10 screws in its VESA holes (75 mm apart),
+  tilted 15 degrees towards the table.
+
+  Frame `<camera_name>_stand_base`: on the table plane (z = 0 is the bottom of the stand), at the
+  center of the base. x points forward (where the camera looks), y to the left, z up.
+  It is also the origin of the STL.
+
+  The transform to the camera comes from the geometry of the stand and the official Luxonis CAD of
+  the DM9095 (OAK-D Lite): the RGB frame is 63.987 mm above the table and 27.186 mm ahead of the
+  center of the base, pitched 15 degrees down. Do not edit these numbers unless the STL changes.
+-->
+<robot xmlns:xacro="http://ros.org/wiki/xacro">
+
+  <xacro:macro name="oak_d_lite_stand"
+    params="camera_name parent mount x y z roll pitch yaw">
+
+    <link name="${camera_name}_stand_base">
+      <visual>
+        <geometry>
+          <mesh filename="package://oak_d_camera/meshes/oak_d_lite_stand.stl"
+            scale="0.001 0.001 0.001" />
+        </geometry>
+        <material name="${camera_name}_stand_material">
+          <color rgba="0.55 0.55 0.6 1" />
+        </material>
+      </visual>
+      <collision>
+        <geometry>
+          <mesh filename="package://oak_d_camera/meshes/oak_d_lite_stand.stl"
+            scale="0.001 0.001 0.001" />
+        </geometry>
+      </collision>
+    </link>
+
+    <!-- Where the stand is placed with respect to `parent` (0 = parent frame on the table) -->
+    <joint name="${camera_name}_stand_joint" type="fixed">
+      <parent link="${parent}" />
+      <child link="${camera_name}_stand_base" />
+      <origin xyz="${x} ${y} ${z}" rpy="${roll} ${pitch} ${yaw}" />
+    </joint>
+
+    <!-- Exact pose of the RGB camera frame on the stand -->
+    <joint name="${camera_name}_stand_camera_joint" type="fixed">
+      <parent link="${camera_name}_stand_base" />
+      <child link="${mount}" />
+      <origin xyz="0.027186 0 0.063987" rpy="0 0.261799 0" />
+    </joint>
+  </xacro:macro>
+</robot>

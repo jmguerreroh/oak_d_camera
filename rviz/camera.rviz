@@ -68,11 +68,11 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
-        oak-d-base-frame:
+        oak_parent_frame:
           Alpha: 1
           Show Axes: false
           Show Trail: false
-        oak-d_frame:
+        oak_base_frame:
           Alpha: 1
           Show Axes: false
           Show Trail: false
@@ -118,28 +118,28 @@ Visualization Manager:
       Max Value: 1
       Median window: 5
       Min Value: 0
-      Name: left_rect
+      Name: color
       Normalize Range: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /left_rect/image
+        Value: color/image
       Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
       Max Value: 1
       Median window: 5
       Min Value: 0
-      Name: right_rect
+      Name: depth
       Normalize Range: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /right_rect/image
+        Value: stereo/depth
       Value: true
     - Alpha: 1
       Autocompute Intensity Bounds: true
@@ -170,14 +170,14 @@ Visualization Manager:
         Durability Policy: Volatile
         History Policy: System Default
         Reliability Policy: Best Effort
-        Value: /stereo/points
+        Value: stereo/points
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
-    Fixed Frame: oak-d_frame
+    Fixed Frame: oak_parent_frame
     Frame Rate: 30
   Name: root
   Tools:
