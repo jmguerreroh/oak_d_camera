@@ -117,7 +117,7 @@ The IMU of the OAK-D and OAK-D Lite (BMI270) only sends raw accelerometer and gy
 - `parent_frame`: frame the camera (or its stand) is placed in, e.g. your robot base or the table. `base_frame`: base frame of the camera.
 - `cam_pos_x`, `cam_pos_y`, `cam_pos_z` (m), `cam_roll`, `cam_pitch`, `cam_yaw` (rad): pose of the camera (or of the stand if `use_stand`) in `parent_frame`.
 - `camera_model`: `OAK-D` or `OAK-D-LITE`.
-- `use_stand`: mount the camera on the printable stand (OAK-D Lite only, see [Printable stand](#printable-stand-oak-d-lite)).
+- `use_stand`: mount the camera on the printable stand (OAK-D Lite only, see [Printable stand](#printable-stand-oak-d-lite)). `stand_tilt`: version of the stand, `15` (camera tilted 15 degrees down) or `0` (vertical).
 
 #### Launch options
 
@@ -136,16 +136,21 @@ The IMU of the OAK-D and OAK-D Lite (BMI270) only sends raw accelerometer and gy
 
 ## Printable stand (OAK-D Lite)
 
-[meshes/oak_d_lite_stand.stl](meshes/oak_d_lite_stand.stl) is a stand to print in PLA (99 x 110 x 81 mm, no supports needed, print it with the base on the bed). The camera is screwed to the back plate through its two VESA holes with **2 x M4x10 screws**, tilted 15 degrees towards the table. The USB-C port and the tripod thread are on the bottom of the camera, so the camera floats 45 mm above the table to leave room for the cable.
+There are two versions of the stand, to print in PLA (99 x 110 mm base, no supports needed, print it with the base on the bed). The camera is screwed to the back plate through its two VESA holes with **2 x M4x10 screws**. The USB-C port and the tripod thread are on the bottom of the camera, so the camera floats about 55 mm above the table to leave room for the plug and the cable.
+
+| `stand_tilt` | STL | Camera |
+|---|---|---|
+| `15` (default) | [meshes/oak_d_lite_stand_tilt15.stl](meshes/oak_d_lite_stand_tilt15.stl) (91 mm high) | tilted 15 degrees towards the table |
+| `0` | [meshes/oak_d_lite_stand_tilt0.stl](meshes/oak_d_lite_stand_tilt0.stl) (86 mm high) | looks horizontally; the plate is behind the origin, so the hole is visible from above |
 
 ```bash
-ros2 launch oak_d_camera camera.launch.py use_stand:=true
+ros2 launch oak_d_camera camera.launch.py use_stand:=true stand_tilt:=0
 ```
 
 The camera frames then hang from the stand: `oak_parent_frame` (`parent_frame`) -> `oak_stand_base` -> `oak_mount` -> `oak_base_frame` -> `oak_rgb_camera_optical_frame`, ...
 
 - `oak_stand_base` is on the **table plane** (z = 0). x points forward (where the camera looks), y to the left, z up (the vertical).
-- **Its origin is the 3 mm through hole in the center of the base.** To find the point of the table that is the origin, look through the hole or mark it with a pencil (tilted forward, because the back plate is above it). Two shallow grooves on the top face also show the axes: one pointing forward ends in the letter `X`, and one along y has the letter `Y` at its +y (left) end.
+- **Its origin is the 3 mm through hole in the center of the base.** To find the point of the table that is the origin, look through the hole or mark it with a pencil (with `stand_tilt:=15` tilted forward, because the back plate is above it). Two shallow grooves on the top face also show the axes: one pointing forward ends in the letter `X`, and one along y has the letter `Y` at its +y (left) end.
 - The pose of the camera in `oak_stand_base` is already in the URDF (from the geometry of the stand and the official Luxonis CAD).
 - Use `cam_pos_x/y/z` and `cam_yaw` to say where the stand is placed in `parent_frame` (e.g. in your robot's base or in a table frame).
 

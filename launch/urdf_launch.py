@@ -28,6 +28,7 @@ def launch_setup(context, *args, **kwargs):
     rs_compat = LaunchConfiguration("rs_compat", default="false")
     use_composition = LaunchConfiguration("use_composition", default="false")
     use_stand = LaunchConfiguration("use_stand", default="false")
+    stand_tilt = LaunchConfiguration("stand_tilt", default="15")
 
     name = LaunchConfiguration("tf_prefix").perform(context)
     robot_description = {
@@ -73,6 +74,9 @@ def launch_setup(context, *args, **kwargs):
                 " ",
                 "use_stand:=",
                 use_stand,
+                " ",
+                "stand_tilt:=",
+                stand_tilt,
             ]
             ),
             value_type=str,
@@ -174,6 +178,11 @@ def generate_launch_description():
             "use_stand",
             default_value="false",
             description="Use base frame for the camera. Default value will be false",
+        ),
+        DeclareLaunchArgument(
+            "stand_tilt",
+            default_value="15",
+            description="Tilt of the printable stand in degrees (only with use_stand): 15 or 0 (vertical).",
         ),
     ]
 

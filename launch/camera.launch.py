@@ -33,6 +33,7 @@ LAUNCH_PARAMS = {
     'use_imu_orientation': ('bool', 'Publish imu/data: the IMU with the orientation estimated on the computer (Madgwick filter). Needs use_imu.'),
     'use_pointcloud': ('bool', 'Publish the point cloud (stereo/points). Needs use_color and use_depth.'),
     'use_stand': ('bool', 'Mount the camera on the printable stand (OAK-D Lite only).'),
+    'stand_tilt': ('int', 'Version of the printable stand: 15 (camera tilted 15 degrees down) or 0 (vertical). Only with use_stand.'),
     'namespace': ('str', 'Namespace of the topics, e.g. oak gives /oak/color/image. Empty: no namespace.'),
     'use_rviz': ('bool', 'Open RViz.'),
     'respawn': ('bool', 'Restart the camera node automatically if it exits (e.g. the USB cable was unplugged).'),
@@ -48,6 +49,7 @@ LAUNCH_PARAMS = {
 }
 ALL_PARAMS = {**NODE_PARAMS, **LAUNCH_PARAMS}
 CAMERA_MODELS = ('OAK-D', 'OAK-D-LITE')
+STAND_TILTS = (0, 15)
 
 
 def _cast(name, value):
@@ -93,6 +95,9 @@ def check_params(params):
     if params['camera_model'] not in CAMERA_MODELS:
         raise RuntimeError(
             f'Invalid camera_model {params["camera_model"]}. Valid models: {", ".join(CAMERA_MODELS)}')
+    if params['stand_tilt'] not in STAND_TILTS:
+        raise RuntimeError(
+            f'Invalid stand_tilt {params["stand_tilt"]}. Valid values: {", ".join(map(str, STAND_TILTS))}')
     if params['use_stand'] and params['camera_model'] != 'OAK-D-LITE':
         raise RuntimeError('use_stand is only available for the OAK-D-LITE')
     if params['use_imu_orientation'] and not params['use_imu']:
@@ -166,7 +171,8 @@ def launch_setup(context, *args, **kwargs):
             'cam_roll': str(params['cam_roll']),
             'cam_pitch': str(params['cam_pitch']),
             'cam_yaw': str(params['cam_yaw']),
-            'use_stand': 'true' if params['use_stand'] else 'false'}.items())
+            'use_stand': 'true' if params['use_stand'] else 'false',
+            'stand_tilt': str(params['stand_tilt'])}.items())
 
     actions = [camera_node, urdf_launch]
     components = cloud_components(params)

@@ -1,27 +1,42 @@
 <?xml version="1.0"?>
 <!--
-  Printable stand for the OAK-D Lite (meshes/oak_d_lite_stand.stl, PLA, no supports).
+  Printable stand for the OAK-D Lite (PLA, no supports). Two versions, selected with `tilt`:
+    15: meshes/oak_d_lite_stand_tilt15.stl, the camera is tilted 15 degrees towards the table.
+     0: meshes/oak_d_lite_stand_tilt0.stl, the camera looks horizontally.
 
-  The camera is screwed to the back plate with two M4x10 screws in its VESA holes (75 mm apart),
-  tilted 15 degrees towards the table.
+  The camera is screwed to the back plate with two M4x10 screws in its VESA holes (75 mm apart).
 
   Frame `<camera_name>_stand_base`: on the table plane (z = 0 is the bottom of the stand), at the
   center of the base. x points forward (where the camera looks), y to the left, z up.
   It is also the origin of the STL.
 
   The transform to the camera comes from the geometry of the stand and the official Luxonis CAD of
-  the DM9095 (OAK-D Lite): the RGB frame is 63.987 mm above the table and 27.186 mm ahead of the
-  center of the base, pitched 15 degrees down. Do not edit these numbers unless the STL changes.
+  the DM9095 (OAK-D Lite). Mount frame in `<camera_name>_stand_base`:
+    tilt 15: 29.774 mm ahead of the center of the base, 73.646 mm above the table, pitched 15 degrees down.
+    tilt  0: -4.850 mm (behind the center, the plate is behind the origin hole), 74.000 mm above the table.
+  Both versions hold the camera 10 mm higher than the first design, to leave room for the USB-C plug.
+  Do not edit these numbers unless the STL changes.
 -->
 <robot xmlns:xacro="http://ros.org/wiki/xacro">
 
   <xacro:macro name="oak_d_lite_stand"
-    params="camera_name parent mount x y z roll pitch yaw">
+    params="camera_name parent mount tilt x y z roll pitch yaw">
+
+    <xacro:if value="${tilt == 15}">
+      <xacro:property name="stand_mesh" value="oak_d_lite_stand_tilt15.stl" />
+      <xacro:property name="camera_xyz" value="0.029774 0 0.073646" />
+      <xacro:property name="camera_pitch" value="0.261799" />
+    </xacro:if>
+    <xacro:if value="${tilt == 0}">
+      <xacro:property name="stand_mesh" value="oak_d_lite_stand_tilt0.stl" />
+      <xacro:property name="camera_xyz" value="-0.00485 0 0.074" />
+      <xacro:property name="camera_pitch" value="0" />
+    </xacro:if>
 
     <link name="${camera_name}_stand_base">
       <visual>
         <geometry>
-          <mesh filename="package://oak_d_camera/meshes/oak_d_lite_stand.stl"
+          <mesh filename="package://oak_d_camera/meshes/${stand_mesh}"
             scale="0.001 0.001 0.001" />
         </geometry>
         <material name="${camera_name}_stand_material">
@@ -30,7 +45,7 @@
       </visual>
       <collision>
         <geometry>
-          <mesh filename="package://oak_d_camera/meshes/oak_d_lite_stand.stl"
+          <mesh filename="package://oak_d_camera/meshes/${stand_mesh}"
             scale="0.001 0.001 0.001" />
         </geometry>
       </collision>
@@ -47,7 +62,7 @@
     <joint name="${camera_name}_stand_camera_joint" type="fixed">
       <parent link="${camera_name}_stand_base" />
       <child link="${mount}" />
-      <origin xyz="0.027186 0 0.063987" rpy="0 0.261799 0" />
+      <origin xyz="${camera_xyz}" rpy="0 ${camera_pitch} 0" />
     </joint>
   </xacro:macro>
 </robot>

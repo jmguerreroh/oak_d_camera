@@ -10,12 +10,18 @@ import xacro
 
 SHARE = get_package_share_directory('oak_d_camera')
 URDF = os.path.join(SHARE, 'urdf', 'base_descr.urdf.xacro')
-STL = os.path.join(SHARE, 'meshes', 'oak_d_lite_stand.stl')
+MESHES = os.path.join(SHARE, 'meshes')
+# tilt of the stand -> (STL, mount frame in oak_stand_base, pitch in degrees)
+STANDS = {
+    '15': ('oak_d_lite_stand_tilt15.stl', [0.029774, 0.0, 0.073646], 15.0),
+    '0': ('oak_d_lite_stand_tilt0.stl', [-0.00485, 0.0, 0.074], 0.0),
+}
 
 
-def _robot(use_stand):
+def _robot(use_stand, stand_tilt='15'):
     doc = xacro.process_file(URDF, mappings={
-        'camera_model': 'OAK-D-LITE', 'camera_name': 'oak', 'use_stand': use_stand})
+        'camera_model': 'OAK-D-LITE', 'camera_name': 'oak', 'use_stand': use_stand,
+        'stand_tilt': stand_tilt})
     return ET.fromstring(doc.toxml())
 
 
@@ -38,8 +44,10 @@ def test_urdf_is_a_single_tree_ending_in_the_optical_frames(use_stand):
         assert node == 'oak_parent_frame'
 
 
-def test_stand_adds_a_table_frame_and_the_exact_camera_pose():
-    robot = _robot('true')
+@pytest.mark.parametrize('tilt', STANDS)
+def test_stand_adds_a_table_frame_and_the_exact_camera_pose(tilt):
+    stl, expected_xyz, pitch = STANDS[tilt]
+    robot = _robot('true', tilt)
     parents = _parents(robot)
     assert parents['oak_stand_base'] == 'oak_parent_frame'
     assert parents['oak_mount'] == 'oak_stand_base'
@@ -47,8 +55,10 @@ def test_stand_adds_a_table_frame_and_the_exact_camera_pose():
     origin = joint.find('origin')
     xyz = [float(v) for v in origin.get('xyz').split()]
     rpy = [float(v) for v in origin.get('rpy').split()]
-    assert xyz == pytest.approx([0.027186, 0.0, 0.063987])
-    assert rpy == pytest.approx([0.0, np.radians(15.0), 0.0], abs=1e-6)
+    assert xyz == pytest.approx(expected_xyz)
+    assert rpy == pytest.approx([0.0, np.radians(pitch), 0.0], abs=1e-6)
+    meshes = {m.get('filename') for m in robot.iter('mesh') if 'oak_d_lite_stand' in m.get('filename')}
+    assert meshes == {f'package://oak_d_camera/meshes/{stl}'}
 
 
 def test_camera_pose_applies_without_the_stand():
@@ -60,8 +70,9 @@ def test_camera_pose_applies_without_the_stand():
     assert joint.find('origin').get('rpy').split()[2] == '0.5'
 
 
-def test_stand_stl_is_in_millimeters_on_the_table_plane():
-    with open(STL, 'rb') as f:
+@pytest.mark.parametrize('tilt', STANDS)
+def test_stand_stl_is_in_millimeters_on_the_table_plane(tilt):
+    with open(os.path.join(MESHES, STANDS[tilt][0]), 'rb') as f:
         data = f.read()
     n = struct.unpack('<I', data[80:84])[0]
     assert len(data) == 84 + 50 * n, 'binary STL expected'
@@ -71,4 +82,4 @@ def test_stand_stl_is_in_millimeters_on_the_table_plane():
     assert abs(v[:, 0].min() + v[:, 0].max()) < 1.0             # centered in x
     assert abs(v[:, 1].min() + v[:, 1].max()) < 1.0             # and in y
     extents = v.max(0) - v.min(0)
-    assert 90 < extents[0] < 110 and 100 < extents[1] < 120 and 70 < extents[2] < 90
+    assert 90 < extents[0] < 110 and 100 < extents[1] < 120 and 80 < extents[2] < 100

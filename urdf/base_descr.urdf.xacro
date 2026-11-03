@@ -13,6 +13,7 @@
 	<xacro:arg name="cam_yaw" default="0.0" />
 	<xacro:arg name="rs_compat" default="false" />
 	<xacro:arg name="use_stand" default="false" />
+	<xacro:arg name="stand_tilt" default="15" />
 
 	<xacro:include filename="$(find oak_d_camera)/urdf/include/depthai_macro.urdf.xacro" />
 	<xacro:include filename="$(find oak_d_camera)/urdf/oak_d_lite_stand.urdf.xacro" />
@@ -27,7 +28,7 @@
 	<!-- With the printable stand: parent_frame -> stand_base (table plane) -> camera (exact) -->
 	<xacro:if value="$(arg use_stand)">
 		<xacro:oak_d_lite_stand camera_name="$(arg camera_name)" parent="$(arg parent_frame)"
-			mount="${mount}"
+			mount="${mount}" tilt="$(arg stand_tilt)"
 			x="$(arg cam_pos_x)" y="$(arg cam_pos_y)" z="$(arg cam_pos_z)"
 			roll="$(arg cam_roll)" pitch="$(arg cam_pitch)" yaw="$(arg cam_yaw)" />
 	</xacro:if>

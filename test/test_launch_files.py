@@ -89,6 +89,7 @@ def test_any_boolean_spelling_is_accepted(value):
     {'camera_model': 'OAK-1'},                  # unknown model
     {'use_stand': 'true', 'camera_model': 'OAK-D'},   # the stand is only for the OAK-D Lite
     {'use_imu': 'false', 'use_imu_orientation': 'true'},   # the orientation needs the IMU
+    {'stand_tilt': '30'},                       # there is no such stand
 ])
 def test_invalid_combinations_are_errors(overrides):
     with pytest.raises(RuntimeError):
@@ -107,3 +108,4 @@ def test_valid_combinations_pass():
     launch_module.check_params(_params())
     launch_module.check_params(_params(use_pointcloud='false', use_color='false'))
     launch_module.check_params(_params(use_stand='true'))
+    launch_module.check_params(_params(use_stand='true', stand_tilt='0'))
