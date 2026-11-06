@@ -43,7 +43,7 @@
     tf_prefix: oak                # Prefix of the camera frames (oak_rgb_camera_optical_frame, ...)
 
     # --- Launch options (used by camera.launch.py, ignored by the node) ---
-    use_stand: true               # Mount the camera on the printable stand (OAK-D Lite only)
+    use_stand: false              # Mount the camera on the printable stand (OAK-D Lite only)
     stand_tilt: 15                # Stand version: 15 (camera tilted 15 degrees down) or 0 (vertical)
     namespace: oak                # Namespace of the topics (/oak/color/image, ...). Empty: topics in the root
     use_rviz: true                # Open RViz
